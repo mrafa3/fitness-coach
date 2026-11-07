@@ -172,14 +172,31 @@ def adherence(conn, week_start: date) -> dict | None:
     done = activities_between(conn, week_start, week_start + timedelta(days=6))
     matched: dict[int, dict] = {}
     used: set[int] = set()
-    # exact-day matches first for every session, then a day early or late; each workout counts once
-    for offsets in ((0,), (-1, 1)):
+    # exact-day matches first for every session, then a day early or late, then tomorrow's session
+    # done today (a swap); each workout counts once
+    today = date.today().isoformat()
+    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    for offsets in ((0,), (-1, 1), (-1,)):
         for i, p in enumerate(planned):
-            if i in matched or p["day"] > date.today().isoformat():
-                continue  # a session whose day hasn't come yet can't be done; an early workout shows as extra
+            if i in matched:
+                continue
+            if p["day"] > today:
+                # a session whose day hasn't come yet isn't done, except tomorrow's strength or run
+                # session done today: the same kind of workout, so clearly a swap. Recovery never
+                # counts early (a run once checked off a mobility session later in the week).
+                early = (offsets == (-1,) and p["day"] == tomorrow and
+                         (p["kind"] == "strength" or (p["kind"] == "run" and p["run_type"] != "recovery")))
+                if not early:
+                    continue
+            elif offsets == (-1,):
+                continue   # the third pass is only for tomorrow's session
             days = {(date.fromisoformat(p["day"]) + timedelta(days=k)).isoformat() for k in offsets}
+            # an early run must cover the planned distance, so a short extra run never marks
+            # tomorrow's run as short (that would read as a miss, not a run still due)
+            full = (lambda a: not (offsets == (-1,) and p["day"] > today and p["kind"] == "run" and p["distance_mi"])
+                    or (a.get("miles") or 0) >= 0.9 * p["distance_mi"])
             j = next((j for j, a in enumerate(done)
-                      if j not in used and a["day"] in days and _matches(p["kind"], a)), None)
+                      if j not in used and a["day"] in days and _matches(p["kind"], a) and full(a)), None)
             if j is not None:
                 matched[i] = done[j]; used.add(j)
     results = []
