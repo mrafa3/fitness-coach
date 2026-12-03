@@ -13,7 +13,7 @@ iFit     ─┼─► Apple Health ─► Health Auto Export (iPhone) ── hom
 NTC      ─┘                     2 REST API automations, hourly                  token + LAN only
 ```
 
-Every send covers the previous 7 days and imports are idempotent, so a send missed while the Mac sleeps is filled in by the next one. After each import the report rebuilds.
+Each send covers everything since the last send that landed (Health Auto Export's "Since Last Sync" period) and imports are idempotent, so days missed while the Mac sleeps or the phone is away are filled in by the next send. After each import the report rebuilds.
 
 What the coach can see: workout type and length for everything, distance and pace for runs, and daily weight, lean mass and body fat. Nike Training Club doesn't pass workout titles or heart rate to Apple Health, so strength sessions are prescribed as a **focus and length** ("Lower body · 30 min") and you pick any matching NTC workout. Effort is judged from completion: sessions done, done at full length, and runs at the planned distance and pace.
 
@@ -58,7 +58,7 @@ Then:
 cd ~/fitness-coach && bash setup.sh
 ```
 
-Setup creates a token, starts the receiver, schedules the Sunday coach, checks the receiver answers, and prints the exact Health Auto Export settings: two automations (Health Metrics, and Workouts version 2) with the URL, header, JSON, date range "Previous 7 Days", hourly. Allow Local Network access on the iPhone and incoming connections for Python on the Mac when asked. Open each automation and tap "Manual Export", then check `~/.fitness-coach/receiver.log` for "imported from" lines.
+Setup creates a token, starts the receiver, schedules the Sunday coach, checks the receiver answers, and prints the exact Health Auto Export settings: two automations (Health Metrics, and Workouts version 2) with the URL, header, JSON, period "Since Last Sync", hourly. Don't use "Default" (only yesterday and today) or "Previous 7 Days" (Health Auto Export runs it only once a day). Allow Local Network access on the iPhone and incoming connections for Python on the Mac when asked. Open each automation and tap "Manual Export", then check `~/.fitness-coach/receiver.log` for "imported from" lines. A manual export uses the automation's period; to resend older days, set it to "Previous 7 Days", tap Manual Export, then set it back to "Since Last Sync".
 
 Sends only land when the iPhone is unlocked, on the same Wi-Fi, and the Mac is awake. "Wake for network access" (System Settings → Battery → Options) helps. The report and the coach both say when data has gone stale.
 
