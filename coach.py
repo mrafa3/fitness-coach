@@ -429,14 +429,66 @@ def check(plan: dict, lim: dict, profile: dict, before: list[str] = ()) -> list[
         problems.append(f"Weekly run miles {total:.1f} exceed limit {lim['max_weekly_miles']}.")
     longest = _longest_allowed(lim)
     for x in runs:
-        if x.get("run_type") == "easy" and is_hard(x):
-            problems.append(f"{x['day']} easy run is over {EASY_RUN_HARD_MINUTES} minutes (or has no pace); keep easy "
-                            "runs at that or less and put extra distance in the long run.")
+        if x.get("run_type") == "easy" and not (x.get("distance_mi") and x.get("target_pace_min_mi")):
+            problems.append(f"{x['day']} easy run needs a distance and a target pace.")
         if (x.get("distance_mi") or 0) > longest:
             problems.append(f"{x['day']} run of {x['distance_mi']} mi is longer than this week's long run ({longest} mi).")
         if x["day"] not in s["weekend_days"] and x.get("distance_mi") and x.get("target_pace_min_mi") \
                 and x["distance_mi"] * x["target_pace_min_mi"] > s["weekday_max_minutes"]:
             problems.append(f"{x['day']} run won't fit in {s['weekday_max_minutes']} minutes; put long runs on the weekend.")
+    return problems
+
+
+QUALITY_TYPES = ("tempo", "intervals")
+EASY_STEP_MI = 0.25   # the smallest easy-run increase that counts as moving forward
+
+
+def progress_problems(conn, plan: dict, week_start: date, lim: dict, prog: dict, profile: dict) -> list[tuple[str, str]]:
+    """Rules the guardrails can't clamp: one quality run once it's unlocked, and after a week with
+    every run done, the running moves forward (long run, an easy run, or a new quality run).
+    Each problem is (a note for you, the feedback for Claude)."""
+    runs = [x for x in plan["sessions"] if x["kind"] == "run"]
+    has_quality = any(x.get("run_type") in QUALITY_TYPES for x in runs)
+    problems = []
+    n_quality = sum(x.get("run_type") in QUALITY_TYPES for x in runs)
+    if prog.get("quality_unlocked") and prog.get("runs_per_week", 3) >= 2 and not has_quality:
+        problems.append(("No quality run, though they're unlocked.",
+                         "Quality runs are unlocked (running_progression.quality_unlocked) but the plan has no "
+                         "tempo or interval run; replace one easy run with one."))
+    if n_quality > 1:
+        problems.append((f"{n_quality} quality runs; the rule is one.",
+                         f"The plan has {n_quality} tempo or interval runs; plan one at most."))
+    prev = week_start - timedelta(days=7)
+    adh = adherence(conn, prev)
+    if not adh or _runs_complete(adh) is not True:
+        return problems
+    last = conn.execute("SELECT run_type, distance_mi FROM planned_sessions WHERE week_start=? AND kind='run'",
+                        (prev.isoformat(),)).fetchall()
+    last_long = max((r["distance_mi"] or 0 for r in last if r["run_type"] == "long"), default=0)
+    last_easy = max((r["distance_mi"] or 0 for r in last if r["run_type"] == "easy"), default=0)
+    last_quality = any(r["run_type"] in QUALITY_TYPES for r in last)
+    long_now = max((x.get("distance_mi") or 0 for x in runs if x.get("run_type") == "long"), default=0)
+    easy = [x for x in runs if x.get("run_type") == "easy"]
+    easy_now = max((x.get("distance_mi") or 0 for x in easy), default=0)
+    moved = (long_now > last_long + 0.05 or (has_quality and prog.get("quality_unlocked") and not last_quality)
+             or (last_easy > 0 and easy_now >= last_easy + EASY_STEP_MI - 0.01))
+    # a cutback week (long run planned under this week's rung) isn't a week to push an easy run
+    cutback = long_now < (lim.get("long_run_mi") or 0) - 0.05
+    if moved or cutback or not easy or last_easy <= 0:
+        return problems
+    # only ask for a longer easy run when one fits: under the weekly cap, and inside the weekday time limit
+    s = profile["schedule"]
+    total = sum(x.get("distance_mi") or 0 for x in runs)
+    def fits(x):
+        d, pace = x.get("distance_mi") or 0, x.get("target_pace_min_mi")
+        need = max(d, last_easy) + EASY_STEP_MI
+        return (total - d + need <= lim["max_weekly_miles"] + 0.01 and need <= _longest_allowed(lim) + 0.01
+                and (x["day"] in s["weekend_days"] or not pace or need * pace <= s["weekday_max_minutes"]))
+    if any(fits(x) for x in easy):
+        problems.append((f"Running doesn't move forward from last week (long run holds, no easy run over {last_easy} mi).",
+                         f"Every run last week was done, but this week's running doesn't move forward: the long run "
+                         f"holds and no easy run is longer than last week's {last_easy} mi. Lengthen one easy run "
+                         f"by {EASY_STEP_MI}-0.5 mi."))
     return problems
 
 
@@ -455,14 +507,6 @@ def clamp(plan: dict, lim: dict, profile: dict, before: list[str] = ()) -> list[
             kept.append(x); seen.add(x["day"])
     if len(kept) < len(plan["sessions"]):
         notes.append("Kept one session per day.")
-    # easy runs back to 30 minutes first, so they stop counting as hard days before the streak fix
-    for x in kept:
-        pace = x.get("target_pace_min_mi")
-        if x["kind"] == "run" and x.get("run_type") == "easy" and pace and x.get("distance_mi") \
-                and x["distance_mi"] * pace > EASY_RUN_HARD_MINUTES:
-            fit = math.floor(EASY_RUN_HARD_MINUTES / pace * 10) / 10
-            notes.append(f"Shortened {x['day']} easy run from {x['distance_mi']} to {fit} mi ({EASY_RUN_HARD_MINUTES} minutes).")
-            x["distance_mi"] = fit
     # too many weekday sessions: drop recovery first, then the latest in the week
     wd = [x for x in kept if x["day"] not in s["weekend_days"]]
     while len(wd) > s["weekday_sessions_max"]:
@@ -478,6 +522,15 @@ def clamp(plan: dict, lim: dict, profile: dict, before: list[str] = ()) -> list[
         # strength first (latest first), then an easy run; keep long and quality runs
         last = DAYS.index(bad[0])
         window = [DAYS[j] for j in (last - 2, last - 1, last) if j >= 0]
+        # first choice: bring an easy run in the streak back to 30 minutes, so it isn't a hard day
+        long_easy = next((x for x in kept if x["day"] in window and x["kind"] == "run" and x.get("run_type") == "easy"
+                          and x.get("target_pace_min_mi") and x.get("distance_mi") and is_hard(x)), None)
+        if long_easy:
+            fit = math.floor(EASY_RUN_HARD_MINUTES / long_easy["target_pace_min_mi"] * 10) / 10
+            notes.append(f"Shortened {long_easy['day']} easy run from {long_easy['distance_mi']} to {fit} mi "
+                         f"({EASY_RUN_HARD_MINUTES} minutes) to avoid three hard days in a row.")
+            long_easy["distance_mi"] = fit
+            continue
         cands = [i for i, x in enumerate(kept) if x["day"] in window and is_hard(x)]
         def cost(i):
             x = kept[i]
@@ -772,6 +825,15 @@ def save(conn, week_start: date, plan: dict, notes: list[str], model: str, ladde
     conn.commit()
 
 
+def _progress(conn, plan, week_start, lim, context, profile) -> list[tuple[str, str]]:
+    """progress_problems, but advisory: a bug here never stops the week's plan."""
+    try:
+        return progress_problems(conn, plan, week_start, lim, context["running_progression"], profile)
+    except Exception as e:
+        print(f"Couldn't check the plan's progression: {type(e).__name__}: {e}", flush=True)
+        return []
+
+
 def main(argv: list[str]) -> None:
     conn = connect()
     week_start = upcoming_monday()
@@ -788,14 +850,22 @@ def main(argv: list[str]) -> None:
     else:
         plan, vnotes = ask_with_retries(context)
         model = MODEL
-        if problems := check(plan, lim, profile, before):
+        hard = check(plan, lim, profile, before)
+        if problems := hard + [fb for _, fb in _progress(conn, plan, week_start, lim, context, profile)]:
             feedback = ("Your previous plan:\n" + json.dumps(plan) +
-                        "\n\nIt broke these limits; revise it:\n" + "\n".join(problems))
+                        "\n\nIt broke these limits or rules; revise it:\n" + "\n".join(problems))
             try:
-                plan, vnotes = validate_plan(ask_claude(context, feedback))
+                revised, rnotes = validate_plan(ask_claude(context, feedback))
+                # a first plan inside every limit is only replaced by a revision that is too
+                if hard or not check(revised, lim, profile, before):
+                    plan, vnotes = revised, rnotes
+                else:
+                    print("The revision broke a limit; keeping the first plan.")
             except (RuntimeError, ValueError, TypeError, OSError, subprocess.SubprocessError) as e:
                 print(f"Revision failed ({e}); keeping the first plan and clamping it.")
     notes = vnotes + (clamp(plan, lim, profile, before) if check(plan, lim, profile, before) else [])
+    lead = "Plan misses a rule" if model == "file" else "Coach missed a rule even after a retry"
+    notes += [f"{lead}: {note}" for note, _ in _progress(conn, plan, week_start, lim, context, profile)]
     save(conn, week_start, plan, notes, model, lim.get("long_run_mi"), context["running_progression"]["quality_unlocked"])
     print(f"Plan saved for week of {week_start}: {len(plan['sessions'])} sessions.")
     for n in notes:
