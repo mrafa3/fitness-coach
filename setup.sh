@@ -212,7 +212,8 @@ cat <<EOF
     URL:          http://$HOST:$PORT/health
     Headers:      Authorization = Bearer $(cat "$DATA/receiver_token")
     Format:       JSON
-    Date range:   Previous 7 Days   (so a missed send is filled in by the next one)
+    Period:       Since Last Sync   (each send picks up from the last one that landed,
+                                   so days the Mac missed are filled in by the next send)
     Sync cadence: every 1 hour
   1) Data type Health Metrics: Weight & Body Mass, Lean Body Mass, Body Fat Percentage
      (aggregation: Days)
@@ -224,6 +225,10 @@ cat <<EOF
   Test it: open each automation and tap "Manual Export", then on this Mac run
       tail ~/.fitness-coach/receiver.log
   and look for "imported from 192.168..." lines.
+
+  A manual export uses the automation's period. To resend older days (a gap, or your
+  first backfill), set the period to "Previous 7 Days", tap Manual Export, then set it
+  back to "Since Last Sync".
 
   Sends only land when your iPhone is unlocked, on the same Wi-Fi, and the Mac is awake.
   To let the Mac receive while its screen is off, turn on System Settings → Battery →
